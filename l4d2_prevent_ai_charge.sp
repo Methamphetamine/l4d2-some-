@@ -38,11 +38,14 @@
 #define DEADLY_Z_DELTA		180.0		// height difference that counts as a deadly drop
 #define CHARGE_RANGE		960.0		// distance used for the "charge chance"
 #define NAV_MAX_NEIGHBOURS	64
+#define WALK_STEP			48.0		// distance between the ground samples of the "direct path" check
+#define WALK_MAX_SAMPLES	40
+#define WALK_MAX_STEP_UP	48.0		// highest step the line may climb between two samples (stairs, curbs)
+#define WALK_MAX_DROP		64.0		// deepest drop between two samples; more than that = gap / ledge
 
 ConVar g_cvEnable;
 ConVar g_cvActions;
 ConVar g_cvPathCheck;
-ConVar g_cvPathTolerance;
 ConVar g_cvResetAirborne;
 ConVar g_cvTargetDir;
 ConVar g_cvBlockBoth;
@@ -71,11 +74,10 @@ public void OnPluginStart()
 
 	g_cvEnable			= CreateConVar("paic_enable", "1", "Enable the plugin", FCVAR_NOTIFY, true, 0.0, true, 1.0);
 	g_cvActions			= CreateConVar("paic_actions", "1", "Cancel the game's ChargerChargeAtVictim action at its start while the charge is blocked (0 = only block the button)", FCVAR_NOTIFY, true, 0.0, true, 1.0);
-	g_cvPathCheck		= CreateConVar("paic_path_check", "0", "Use L4D2_NavAreaBuildPath to allow a charge when a direct path exists (0 = assume no path, safer; the native is heavy and crashed before when called every tick)", FCVAR_NOTIFY, true, 0.0, true, 1.0);
-	g_cvPathTolerance	= CreateConVar("paic_path_tolerance", "1.0", "Max path length = distance to target * this value (VScript used 1.0)", FCVAR_NOTIFY, true, 1.0, true, 5.0);
+	g_cvPathCheck		= CreateConVar("paic_path_check", "0", "1 = allow a charge when the straight line to the target is walkable (checked with ground traces, no nav pathfinding); 0 = assume there is no direct path", FCVAR_NOTIFY, true, 0.0, true, 1.0);
 	g_cvResetAirborne	= CreateConVar("paic_reset_airborne", "0", "Reset the bot command (BOT_CMD_RESET) while the target has vertical velocity, like the VScript did", FCVAR_NOTIFY, true, 0.0, true, 1.0);
 	g_cvTargetDir		= CreateConVar("paic_target_dir", "0", "Direction of the target-side deadly check: 0 = like the VScript (mirrored yaw), 1 = charge direction (same as the charger), 2 = opposite direction (+180)", FCVAR_NOTIFY, true, 0.0, true, 2.0);
-	g_cvBlockBoth		= CreateConVar("paic_block_both", "0", "1 = block the charge when the charger OR the target is in a deadly spot, 0 = like the VScript (when both are deadly the charge is allowed, and forced at point-blank)", FCVAR_NOTIFY, true, 0.0, true, 1.0);
+	g_cvBlockBoth		= CreateConVar("paic_block_both", "1", "1 = block the charge when the charger OR the target is in a deadly spot, 0 = like the VScript (when both are deadly the charge is allowed, and forced at point-blank)", FCVAR_NOTIFY, true, 0.0, true, 1.0);
 	g_cvDebug			= CreateConVar("paic_debug", "0", "0 = off, 1 = print debug info to the server console, 2 = also write crash breadcrumbs to logs/paic_breadcrumbs.log before every nav native call", FCVAR_NOTIFY, true, 0.0, true, 2.0);
 
 	AutoExecConfig(true, "l4d2_prevent_ai_charge");
@@ -127,8 +129,10 @@ public Action ChargerChargeAtVictim_OnStart( BehaviorAction action, int actor, B
 	if ( g_cvDebug.BoolValue )
 		PrintToServer("[PAIC] charger %d: ChargerChargeAtVictim cancelled (deadly charge)", actor);
 
-	// the original OnStart is not executed, the action ends right away
-	return action.Done("PreventAICharge: deadly charge");
+	// Done() only sets the result (it returns Plugin_Changed, the original OnStart would STILL run and its result would be discarded).
+	// Plugin_Handled is what blocks the original OnStart, so the action really ends right away
+	action.Done("PreventAICharge: deadly charge");
+	return Plugin_Handled;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -276,7 +280,7 @@ void ThinkCharger( int client )
 		// paic_block_both 0 = VScript: when both are deadly the charge is allowed (and forced at point-blank)
 		bool blockThis = g_cvBlockBoth.BoolValue ? true : !deadlyBoth;
 
-		if ( blockThis && hitTarget && !HasDirectPath(client, target, distance) )
+		if ( blockThis && hitTarget && !HasDirectPath(client, target) )
 			g_bBlock[client] = true;
 
 		if ( !g_cvBlockBoth.BoolValue && deadlyBoth && hitTarget && chance > 90.0 )
@@ -302,18 +306,81 @@ void PressAbility( int client, int chargeUsed )
 		g_bPressAttack2[client] = true;			// punch
 }
 
-bool HasDirectPath( int client, int target, float distance )
+/**
+ * Is the straight line from the charger to the target walkable?
+ * The VScript asked the nav mesh for a path that is not longer than the straight distance, which is the same question.
+ * L4D2_NavAreaBuildPath is NOT used: it crashes the server here (SIGSEGV inside NavAreaBuildPath, right at charger spawn).
+ * Instead the line is sampled every WALK_STEP units: there must be floor under every sample (no gap / ledge),
+ * no step higher than WALK_MAX_STEP_UP and nothing solid between two samples (wall, fence).
+ */
+bool HasDirectPath( int client, int target )
 {
 	if ( !g_cvPathCheck.BoolValue )
 		return false;
 
-	Address start = GetAreaOf(client);
-	Address goal = GetAreaOf(target);
+	float start[3], end[3];
+	GetClientAbsOrigin(client, start);
+	GetClientAbsOrigin(target, end);
 
-	if ( start == Address_Null || goal == Address_Null )
-		return false;
+	float delta[3];
+	SubtractVectors(end, start, delta);
 
-	return L4D2_NavAreaBuildPath(start, goal, distance * g_cvPathTolerance.FloatValue, TEAM_INFECTED, true);
+	float length = SquareRoot(delta[0] * delta[0] + delta[1] * delta[1]);
+	if ( length < 1.0 )
+		return true;
+
+	int steps = RoundToCeil(length / WALK_STEP);
+	if ( steps > WALK_MAX_SAMPLES )
+		return false;	// too far to be a "direct" charge anyway
+
+	float previous[3];
+	previous = start;
+
+	for ( int i = 1; i <= steps; i++ )
+	{
+		float t = float(i) / float(steps);
+
+		float point[3];
+		point[0] = start[0] + delta[0] * t;
+		point[1] = start[1] + delta[1] * t;
+		point[2] = previous[2];
+
+		// floor under the sample: start a little above the previous floor height and look down
+		float top[3], bottom[3];
+		top = point;
+		bottom = point;
+		top[2] += WALK_MAX_STEP_UP;
+		bottom[2] -= WALK_MAX_DROP;
+
+		Handle trace = TR_TraceRayFilterEx(top, bottom, MASK_PLAYERSOLID, RayType_EndPoint, TraceFilter_NoPlayers);
+
+		bool floorFound = TR_DidHit(trace) && !TR_StartSolid(trace);
+		if ( floorFound )
+			TR_GetEndPosition(point, trace);
+
+		delete trace;
+
+		if ( !floorFound )
+			return false;	// gap, ledge or the sample is inside a wall
+
+		// nothing solid between the previous and the new sample (waist height)
+		float from[3], to[3];
+		from = previous;
+		to = point;
+		from[2] += 32.0;
+		to[2] += 32.0;
+
+		trace = TR_TraceRayFilterEx(from, to, MASK_PLAYERSOLID, RayType_EndPoint, TraceFilter_NoPlayers);
+		bool blocked = TR_DidHit(trace);
+		delete trace;
+
+		if ( blocked )
+			return false;	// wall, fence, glass
+
+		previous = point;
+	}
+
+	return true;
 }
 
 /**
@@ -533,6 +600,11 @@ bool IsAiCharger( int client )
 		&& IsPlayerAlive(client)
 		&& GetEntProp(client, Prop_Send, "m_zombieClass") == ZC_CHARGER
 		&& !GetEntProp(client, Prop_Send, "m_isGhost");
+}
+
+public bool TraceFilter_NoPlayers( int entity, int contentsMask, any data )
+{
+	return entity > MaxClients;
 }
 
 public bool TraceFilter_IgnoreSelf( int entity, int contentsMask, any data )
