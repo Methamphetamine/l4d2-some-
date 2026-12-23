@@ -38,6 +38,8 @@
 #define DEADLY_Z_DELTA		180.0		// height difference that counts as a deadly drop
 #define CHARGE_RANGE		960.0		// distance used for the "charge chance"
 #define NAV_MAX_NEIGHBOURS	64
+#define BLOCK_COOLDOWN		0.3			// while a charge is blocked the ability is kept "not ready" for this long (refreshed every think)
+#define MELEE_RANGE			120.0		// closer than this the AI punches by itself: no aim snaps, no forced button presses
 #define WALK_STEP			48.0		// distance between the ground samples of the "direct path" check
 #define WALK_MAX_SAMPLES	40
 #define WALK_MAX_STEP_UP	48.0		// highest step the line may climb between two samples (stairs, curbs)
@@ -76,7 +78,7 @@ public void OnPluginStart()
 	g_cvActions			= CreateConVar("paic_actions", "1", "Cancel the game's ChargerChargeAtVictim action at its start while the charge is blocked (0 = only block the button)", FCVAR_NOTIFY, true, 0.0, true, 1.0);
 	g_cvPathCheck		= CreateConVar("paic_path_check", "0", "1 = allow a charge when the straight line to the target is walkable (checked with ground traces, no nav pathfinding); 0 = assume there is no direct path", FCVAR_NOTIFY, true, 0.0, true, 1.0);
 	g_cvResetAirborne	= CreateConVar("paic_reset_airborne", "0", "Reset the bot command (BOT_CMD_RESET) while the target has vertical velocity, like the VScript did", FCVAR_NOTIFY, true, 0.0, true, 1.0);
-	g_cvTargetDir		= CreateConVar("paic_target_dir", "0", "Direction of the target-side deadly check: 0 = like the VScript (mirrored yaw), 1 = charge direction (same as the charger), 2 = opposite direction (+180)", FCVAR_NOTIFY, true, 0.0, true, 2.0);
+	g_cvTargetDir		= CreateConVar("paic_target_dir", "1", "Direction of the target-side deadly check: 0 = like the VScript (mirrored yaw), 1 = charge direction (same as the charger), 2 = opposite direction (+180)", FCVAR_NOTIFY, true, 0.0, true, 2.0);
 	g_cvBlockBoth		= CreateConVar("paic_block_both", "1", "1 = block the charge when the charger OR the target is in a deadly spot, 0 = like the VScript (when both are deadly the charge is allowed, and forced at point-blank)", FCVAR_NOTIFY, true, 0.0, true, 1.0);
 	g_cvDebug			= CreateConVar("paic_debug", "0", "0 = off, 1 = print debug info to the server console, 2 = also write crash breadcrumbs to logs/paic_breadcrumbs.log before every nav native call", FCVAR_NOTIFY, true, 0.0, true, 2.0);
 
@@ -241,6 +243,7 @@ void ThinkCharger( int client )
 	GetClientAbsOrigin(client, origin);
 	GetClientAbsOrigin(target, targetOrigin);
 	float distance = GetVectorDistance(origin, targetOrigin);
+	bool meleeRange = distance < MELEE_RANGE;
 
 	float chance = 100.0 - (distance / CHARGE_RANGE * 100.0);
 	if ( chance > 100.0 )
@@ -265,7 +268,7 @@ void ThinkCharger( int client )
 			if ( chance < 60.0 && chargeTime > 1.5 )
 				AimAt(client, target);
 		}
-		else
+		else if ( !meleeRange )
 		{
 			AimAt(client, target);
 		}
@@ -284,12 +287,17 @@ void ThinkCharger( int client )
 			g_bBlock[client] = true;
 
 		if ( !g_cvBlockBoth.BoolValue && deadlyBoth && hitTarget && chance > 90.0 )
-			PressAbility(client, chargeUsed);
+			PressAbility(client, ability, chargeUsed, meleeRange);
 	}
 	else if ( chance > 75.0 && hitTarget )
 	{
-		PressAbility(client, chargeUsed);
+		PressAbility(client, ability, chargeUsed, meleeRange);
 	}
+
+	// A blocked charge made the AI wait next to the survivor for about a second (it keeps pressing the masked button)
+	// before it gave up and punched. With the ability on "cooldown" it punches right away, like after a used charge.
+	if ( g_bBlock[client] )
+		BlockAbilityFor(ability, BLOCK_COOLDOWN);
 
 	if ( g_cvDebug.BoolValue )
 	{
@@ -298,12 +306,34 @@ void ThinkCharger( int client )
 	}
 }
 
-void PressAbility( int client, int chargeUsed )
+/** Keep the ability "not ready" until now + time. Never shortens a longer real cooldown. */
+void BlockAbilityFor( int ability, float time )
 {
+	float until = GetGameTime() + time;
+
+	if ( GetEntPropFloat(ability, Prop_Send, "m_timestamp") < until )
+	{
+		SetEntPropFloat(ability, Prop_Send, "m_duration", time);
+		SetEntPropFloat(ability, Prop_Send, "m_timestamp", until);
+	}
+}
+
+void PressAbility( int client, int ability, int chargeUsed, bool meleeRange )
+{
+	// in melee range the AI punches by itself, forced presses there only get in its way
+	if ( meleeRange )
+		return;
+
 	if ( chargeUsed == 0 )
-		g_bPressAttack[client] = true;			// start the charge
+	{
+		// ask for a charge only when the ability is ready (m_timestamp = time it can be used again)
+		if ( GetEntPropFloat(ability, Prop_Send, "m_timestamp") <= GetGameTime() )
+			g_bPressAttack[client] = true;			// start the charge
+	}
 	else if ( chargeUsed == 1 )
-		g_bPressAttack2[client] = true;			// punch
+	{
+		g_bPressAttack2[client] = true;				// punch
+	}
 }
 
 /**
