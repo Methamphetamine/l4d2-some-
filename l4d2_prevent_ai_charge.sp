@@ -1,7 +1,7 @@
 /**
  * [L4D2] Prevent AI Charge
  *
- * SourceMod port of the VScript "PreventAICharge" by Solved/Devlos (Timonenluca).
+ * SourceMod port of the VScript "PreventAICharge" by Solved/Devlos (Timonenluca)(https://steamcommunity.com/sharedfiles/filedetails/?id=2987835896).
  *
  * What it does for AI (bot) Chargers:
  *   - keeps the charger aimed at its target (snap aim) before / during a charge
