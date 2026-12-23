@@ -39,6 +39,9 @@
 #define CHARGE_RANGE		960.0		// distance used for the "charge chance"
 #define NAV_MAX_NEIGHBOURS	64
 #define BLOCK_COOLDOWN		0.3			// while a charge is blocked the ability is kept "not ready" for this long (refreshed every think)
+#define STUCK_TIME			3.0			// blocked and not moving for this long = the charger is stuck (no walkable way to the target)
+#define STUCK_MOVE_DIST		48.0		// moved less than this during STUCK_TIME = "not moving"
+#define RELEASE_TIME		4.0			// how long a stuck charger is allowed to use its charge
 #define MELEE_RANGE			120.0		// closer than this the AI punches by itself: no aim snaps, no forced button presses
 #define WALK_STEP			48.0		// distance between the ground samples of the "direct path" check
 #define WALK_MAX_SAMPLES	40
@@ -61,6 +64,15 @@ bool g_bBlock[MAXPLAYERS + 1];
 bool g_bPressAttack[MAXPLAYERS + 1];
 bool g_bPressAttack2[MAXPLAYERS + 1];
 
+// stuck detection
+float g_flStuckSince[MAXPLAYERS + 1];
+float g_vecStuckPos[MAXPLAYERS + 1][3];
+float g_flReleaseUntil[MAXPLAYERS + 1];
+
+// debug output throttle
+int g_iDebugState[MAXPLAYERS + 1];
+float g_flDebugNext[MAXPLAYERS + 1];
+
 public Plugin myinfo =
 {
 	name		= "[L4D2] Prevent AI Charge",
@@ -76,7 +88,7 @@ public void OnPluginStart()
 
 	g_cvEnable			= CreateConVar("paic_enable", "1", "Enable the plugin", FCVAR_NOTIFY, true, 0.0, true, 1.0);
 	g_cvActions			= CreateConVar("paic_actions", "1", "Cancel the game's ChargerChargeAtVictim action at its start while the charge is blocked (0 = only block the button)", FCVAR_NOTIFY, true, 0.0, true, 1.0);
-	g_cvPathCheck		= CreateConVar("paic_path_check", "1", "1 = allow a charge when the straight line to the target is walkable (checked with ground traces, no nav pathfinding); 0 = assume there is no direct path", FCVAR_NOTIFY, true, 0.0, true, 1.0);
+	g_cvPathCheck		= CreateConVar("paic_path_check", "0", "1 = allow a charge when the straight line to the target is walkable (checked with ground traces, no nav pathfinding); 0 = assume there is no direct path", FCVAR_NOTIFY, true, 0.0, true, 1.0);
 	g_cvResetAirborne	= CreateConVar("paic_reset_airborne", "0", "Reset the bot command (BOT_CMD_RESET) while the target has vertical velocity, like the VScript did", FCVAR_NOTIFY, true, 0.0, true, 1.0);
 	g_cvTargetDir		= CreateConVar("paic_target_dir", "1", "Direction of the target-side deadly check: 0 = like the VScript (mirrored yaw), 1 = charge direction (same as the charger), 2 = opposite direction (+180)", FCVAR_NOTIFY, true, 0.0, true, 2.0);
 	g_cvBlockBoth		= CreateConVar("paic_block_both", "1", "1 = block the charge when the charger OR the target is in a deadly spot, 0 = like the VScript (when both are deadly the charge is allowed, and forced at point-blank)", FCVAR_NOTIFY, true, 0.0, true, 1.0);
@@ -105,6 +117,8 @@ void ResetState(int client)
 	g_bBlock[client] = false;
 	g_bPressAttack[client] = false;
 	g_bPressAttack2[client] = false;
+	g_flStuckSince[client] = 0.0;
+	g_flReleaseUntil[client] = 0.0;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -294,15 +308,55 @@ void ThinkCharger( int client )
 		PressAbility(client, ability, chargeUsed, meleeRange);
 	}
 
+	// A charger that is blocked and does not move (no walkable way to the target) would stand there forever.
+	// After STUCK_TIME without moving it may use its charge for RELEASE_TIME. Not in melee range: there the AI punches.
+	float time = GetGameTime();
+
+	if ( time < g_flReleaseUntil[client] )
+	{
+		g_bBlock[client] = false;
+		g_flStuckSince[client] = 0.0;
+	}
+	else if ( g_bBlock[client] && !meleeRange )
+	{
+		if ( g_flStuckSince[client] == 0.0 || GetVectorDistance(origin, g_vecStuckPos[client]) > STUCK_MOVE_DIST )
+		{
+			g_flStuckSince[client] = time;
+			g_vecStuckPos[client] = origin;
+		}
+		else if ( time - g_flStuckSince[client] >= STUCK_TIME )
+		{
+			g_flReleaseUntil[client] = time + RELEASE_TIME;
+			g_flStuckSince[client] = 0.0;
+			g_bBlock[client] = false;
+
+			if ( g_cvDebug.BoolValue )
+				PrintToServer("[PAIC] charger %d is stuck: charge allowed for %.0f s", client, RELEASE_TIME);
+		}
+	}
+	else
+	{
+		g_flStuckSince[client] = 0.0;
+	}
+
 	// A blocked charge made the AI wait next to the survivor for about a second (it keeps pressing the masked button)
 	// before it gave up and punched. With the ability on "cooldown" it punches right away, like after a used charge.
 	if ( g_bBlock[client] )
 		BlockAbilityFor(ability, BLOCK_COOLDOWN);
 
+	// debug output: only when something changed, otherwise at most once every 2 seconds
 	if ( g_cvDebug.BoolValue )
 	{
-		PrintToServer("[PAIC] charger %d target %d dist %.0f chance %.0f hit %d deadly self/target %d/%d block %d press %d/%d",
-			client, target, distance, chance, hitTarget, deadlySelf, deadlyTarget, g_bBlock[client], g_bPressAttack[client], g_bPressAttack2[client]);
+		int state = (hitTarget ? 1 : 0) | (deadlySelf ? 2 : 0) | (deadlyTarget ? 4 : 0) | (g_bBlock[client] ? 8 : 0) | (g_bPressAttack[client] ? 16 : 0) | (g_bPressAttack2[client] ? 32 : 0);
+
+		if ( state != g_iDebugState[client] || GetGameTime() >= g_flDebugNext[client] )
+		{
+			g_iDebugState[client] = state;
+			g_flDebugNext[client] = GetGameTime() + 2.0;
+
+			PrintToServer("[PAIC] charger %d target %d dist %.0f chance %.0f hit %d deadly self/target %d/%d block %d press %d/%d",
+				client, target, distance, chance, hitTarget, deadlySelf, deadlyTarget, g_bBlock[client], g_bPressAttack[client], g_bPressAttack2[client]);
+		}
 	}
 }
 
