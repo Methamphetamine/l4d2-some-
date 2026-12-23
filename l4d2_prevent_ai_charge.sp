@@ -76,7 +76,7 @@ public void OnPluginStart()
 
 	g_cvEnable			= CreateConVar("paic_enable", "1", "Enable the plugin", FCVAR_NOTIFY, true, 0.0, true, 1.0);
 	g_cvActions			= CreateConVar("paic_actions", "1", "Cancel the game's ChargerChargeAtVictim action at its start while the charge is blocked (0 = only block the button)", FCVAR_NOTIFY, true, 0.0, true, 1.0);
-	g_cvPathCheck		= CreateConVar("paic_path_check", "0", "1 = allow a charge when the straight line to the target is walkable (checked with ground traces, no nav pathfinding); 0 = assume there is no direct path", FCVAR_NOTIFY, true, 0.0, true, 1.0);
+	g_cvPathCheck		= CreateConVar("paic_path_check", "1", "1 = allow a charge when the straight line to the target is walkable (checked with ground traces, no nav pathfinding); 0 = assume there is no direct path", FCVAR_NOTIFY, true, 0.0, true, 1.0);
 	g_cvResetAirborne	= CreateConVar("paic_reset_airborne", "0", "Reset the bot command (BOT_CMD_RESET) while the target has vertical velocity, like the VScript did", FCVAR_NOTIFY, true, 0.0, true, 1.0);
 	g_cvTargetDir		= CreateConVar("paic_target_dir", "1", "Direction of the target-side deadly check: 0 = like the VScript (mirrored yaw), 1 = charge direction (same as the charger), 2 = opposite direction (+180)", FCVAR_NOTIFY, true, 0.0, true, 2.0);
 	g_cvBlockBoth		= CreateConVar("paic_block_both", "1", "1 = block the charge when the charger OR the target is in a deadly spot, 0 = like the VScript (when both are deadly the charge is allowed, and forced at point-blank)", FCVAR_NOTIFY, true, 0.0, true, 1.0);
