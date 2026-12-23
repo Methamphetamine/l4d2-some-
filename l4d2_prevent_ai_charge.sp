@@ -197,7 +197,7 @@ public Action Timer_Think( Handle timer )
 {
 	for ( int i = 1; i <= MaxClients; i++ )
 	{
-		if ( !g_cvEnable.BoolValue || !IsAiCharger(i) )
+		if ( !g_cvEnable.BoolValue || !IsAiCharger(i) || GetEntityMoveType(i) == MOVETYPE_LADDER )
 		{
 			ResetState(i);
 			continue;
