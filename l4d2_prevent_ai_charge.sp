@@ -1,8 +1,5 @@
 /**
- * [L4D2] Prevent AI Charge (FAR experiment)
- *
- * Same as l4d2_prevent_ai_charge.sp, but a clear straight path lets the charger start its charge from far away
- * (FAR_CHARGE_CHANCE) instead of only at close range. Experimental, not the VScript behaviour.
+ * [L4D2] Prevent AI Charge
  *
  * SourceMod port of the VScript "PreventAICharge" by Solved/Devlos (Timonenluca).
  *
@@ -41,9 +38,7 @@
 #define DEADLY_Z_DELTA		180.0		// height difference that counts as a deadly drop
 #define CHARGE_RANGE		960.0		// distance used for the "charge chance"
 #define NAV_MAX_NEIGHBOURS	64
-#define FAR_CHARGE_CHANCE	20.0		// forced charge starts when chance > this (20 = about 768 units; the VScript used 75 = about 240 units; chance is 0 beyond 960)
-#define FAR_MAX_SLOPE		0.6			// forced charge only when |height difference| / distance <= this (0.6 = about 31 degrees). Steep stairs or a target above a ledge are not charged at
-#define BLOCK_COOLDOWN		0.3			// while a charge is blocked the ability is kept "not ready" for this long (refreshed every think)
+#define BLOCK_COOLDOWN		0.1			// while a charge is blocked the ability is kept "not ready" for this long (refreshed every think)
 #define STUCK_TIME			1.0			// blocked and not moving for this long = the charger is stuck (no walkable way to the target)
 #define STUCK_MOVE_DIST		48.0		// moved less than this during STUCK_TIME = "not moving"
 #define RELEASE_TIME		3.0			// how long a stuck charger is allowed to use its charge
@@ -74,6 +69,10 @@ float g_flStuckSince[MAXPLAYERS + 1];
 float g_vecStuckPos[MAXPLAYERS + 1][3];
 float g_flReleaseUntil[MAXPLAYERS + 1];
 
+// movement watch: a charger that stands still is left alone (no view snaps), so the AI can get itself out
+float g_vecMovePos[MAXPLAYERS + 1][3];
+float g_flMovedAt[MAXPLAYERS + 1];
+
 // debug output throttle
 int g_iDebugState[MAXPLAYERS + 1];
 float g_flDebugNext[MAXPLAYERS + 1];
@@ -82,7 +81,7 @@ public Plugin myinfo =
 {
 	name		= "[L4D2] Prevent AI Charge",
 	author		= "port of PreventAICharge by Solved/Devlos",
-	description	= "AI Chargers do not charge into deadly drops, aim at the target and charge from far away when the path is clear (experimental)",
+	description	= "AI Chargers do not charge into deadly drops, aim at the target and charge at point-blank",
 	version		= PLUGIN_VERSION,
 	url			= ""
 };
@@ -270,13 +269,19 @@ void ThinkCharger( int client )
 	float distance = GetVectorDistance(origin, targetOrigin);
 	bool meleeRange = distance < MELEE_RANGE;
 
+	if ( GetVectorDistance(origin, g_vecMovePos[client]) > 24.0 )
+	{
+		g_vecMovePos[client] = origin;
+		g_flMovedAt[client] = GetGameTime();
+	}
+	bool standing = GetGameTime() - g_flMovedAt[client] > 0.5;
+
 	// A free sweep through the air (up to a ledge, up a stairwell) is not a charge line: the charger runs on the floor.
 	// So the body check alone only counts on the same level; with a height difference the floor walk must work.
 	bool sameLevel = FloatAbs(targetOrigin[2] - origin[2]) <= WALK_MAX_STEP_UP;
-	bool clearLine = walkable || (sameLevel && HasClearBody(client, target));
-	// steepness of the line to the target: a far charge goes straight, so on a steep slope it runs into the steps / railing
-	float slope = (distance > 1.0) ? FloatAbs(targetOrigin[2] - origin[2]) / distance : 0.0;
-	bool gentle = slope <= FAR_MAX_SLOPE;
+	// same level: the whole body must fit (the walk check is only a thin ray and misses corners and posts).
+	// different level (stairs): the body sweep hits the steps, so the floor walk decides
+	bool clearLine = sameLevel ? HasClearBody(client, target) : walkable;
 
 	float chance = 100.0 - (distance / CHARGE_RANGE * 100.0);
 	if ( chance > 100.0 )
@@ -301,17 +306,18 @@ void ThinkCharger( int client )
 
 			if ( clearLine && chance < 60.0 && chargeTime > 1.5 )
 			{
+				// steer only while the target is still ahead: after a dodge the charger must not turn around
 				float ang[3], fwd[3], dir[3];
 				GetClientEyeAngles(client, ang);
 				GetAngleVectors(ang, fwd, NULL_VECTOR, NULL_VECTOR);
 				SubtractVectors(targetOrigin, origin, dir);
 				NormalizeVector(dir, dir);
-			
+
 				if ( GetVectorDotProduct(fwd, dir) > 0.8 )
 					AimAt(client, target);
 			}
 		}
-		else if ( clearLine && !meleeRange )
+		else if ( clearLine && !meleeRange && !standing )
 		{
 			AimAt(client, target);
 		}
@@ -333,9 +339,9 @@ void ThinkCharger( int client )
 			PressAbility(client, ability, chargeUsed, meleeRange);
 	}
 	// a walkable line makes the deadly spots along it irrelevant for the charge itself (stairs flag deadly on the target side)
-	if ( walkable && gentle && !g_bBlock[client] && hitTarget && clearLine && chance > FAR_CHARGE_CHANCE )
+	if ( walkable && !g_bBlock[client] && hitTarget && clearLine && chance > 75.0 )
 		PressAbility(client, ability, chargeUsed, meleeRange);
-	else if ( gentle && !deadlyAny && chance > FAR_CHARGE_CHANCE && hitTarget && clearLine )
+	else if ( !deadlyAny && chance > 75.0 && hitTarget && clearLine )
 	{
 		PressAbility(client, ability, chargeUsed, meleeRange);
 	}
@@ -387,8 +393,8 @@ void ThinkCharger( int client )
 			g_iDebugState[client] = state;
 			g_flDebugNext[client] = GetGameTime() + 2.0;
 
-			PrintToServer("[PAIC] charger %d target %d dist %.0f dz %.0f chance %.0f hit %d deadly self/target %d/%d block %d press %d/%d",
-				client, target, distance, targetOrigin[2] - origin[2], chance, hitTarget, deadlySelf, deadlyTarget, g_bBlock[client], g_bPressAttack[client], g_bPressAttack2[client]);
+			PrintToServer("[PAIC] charger %d target %d dist %.0f chance %.0f hit %d deadly self/target %d/%d block %d press %d/%d",
+				client, target, distance, chance, hitTarget, deadlySelf, deadlyTarget, g_bBlock[client], g_bPressAttack[client], g_bPressAttack2[client]);
 		}
 	}
 }
