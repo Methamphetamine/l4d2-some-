@@ -1,7 +1,10 @@
 /**
- * [L4D2] Prevent AI Charge
+ * [L4D2] Prevent AI Charge (FAR experiment)
  *
- * SourceMod port of the VScript "PreventAICharge" by Solved/Devlos (Timonenluca)(https://steamcommunity.com/sharedfiles/filedetails/?id=2987835896).
+ * Same as l4d2_prevent_ai_charge.sp, but a clear straight path lets the charger start its charge from far away
+ * (FAR_CHARGE_CHANCE) instead of only at close range. Experimental, not the VScript behaviour.
+ *
+ * SourceMod port of the VScript "PreventAICharge" by Solved/Devlos (Timonenluca).
  *
  * What it does for AI (bot) Chargers:
  *   - keeps the charger aimed at its target (snap aim) before / during a charge
@@ -38,10 +41,12 @@
 #define DEADLY_Z_DELTA		180.0		// height difference that counts as a deadly drop
 #define CHARGE_RANGE		960.0		// distance used for the "charge chance"
 #define NAV_MAX_NEIGHBOURS	64
+#define FAR_CHARGE_CHANCE	20.0		// forced charge starts when chance > this (20 = about 768 units; the VScript used 75 = about 240 units; chance is 0 beyond 960)
+#define FAR_MAX_SLOPE		0.6			// forced charge only when |height difference| / distance <= this (0.6 = about 31 degrees). Steep stairs or a target above a ledge are not charged at
 #define BLOCK_COOLDOWN		0.3			// while a charge is blocked the ability is kept "not ready" for this long (refreshed every think)
-#define STUCK_TIME			3.0			// blocked and not moving for this long = the charger is stuck (no walkable way to the target)
+#define STUCK_TIME			1.0			// blocked and not moving for this long = the charger is stuck (no walkable way to the target)
 #define STUCK_MOVE_DIST		48.0		// moved less than this during STUCK_TIME = "not moving"
-#define RELEASE_TIME		4.0			// how long a stuck charger is allowed to use its charge
+#define RELEASE_TIME		3.0			// how long a stuck charger is allowed to use its charge
 #define MELEE_RANGE			120.0		// closer than this the AI punches by itself: no aim snaps, no forced button presses
 #define WALK_STEP			48.0		// distance between the ground samples of the "direct path" check
 #define WALK_MAX_SAMPLES	40
@@ -77,7 +82,7 @@ public Plugin myinfo =
 {
 	name		= "[L4D2] Prevent AI Charge",
 	author		= "port of PreventAICharge by Solved/Devlos",
-	description	= "AI Chargers do not charge into deadly drops, aim at the target and charge at point-blank",
+	description	= "AI Chargers do not charge into deadly drops, aim at the target and charge from far away when the path is clear (experimental)",
 	version		= PLUGIN_VERSION,
 	url			= ""
 };
@@ -88,7 +93,7 @@ public void OnPluginStart()
 
 	g_cvEnable			= CreateConVar("paic_enable", "1", "Enable the plugin", FCVAR_NOTIFY, true, 0.0, true, 1.0);
 	g_cvActions			= CreateConVar("paic_actions", "1", "Cancel the game's ChargerChargeAtVictim action at its start while the charge is blocked (0 = only block the button)", FCVAR_NOTIFY, true, 0.0, true, 1.0);
-	g_cvPathCheck		= CreateConVar("paic_path_check", "0", "1 = allow a charge when the straight line to the target is walkable (checked with ground traces, no nav pathfinding); 0 = assume there is no direct path", FCVAR_NOTIFY, true, 0.0, true, 1.0);
+	g_cvPathCheck		= CreateConVar("paic_path_check", "1", "1 = allow a charge when the straight line to the target is walkable (ground traces, stairs included); 0 = never treat a deadly spot as walkable", FCVAR_NOTIFY, true, 0.0, true, 1.0);
 	g_cvResetAirborne	= CreateConVar("paic_reset_airborne", "0", "Reset the bot command (BOT_CMD_RESET) while the target has vertical velocity, like the VScript did", FCVAR_NOTIFY, true, 0.0, true, 1.0);
 	g_cvTargetDir		= CreateConVar("paic_target_dir", "1", "Direction of the target-side deadly check: 0 = like the VScript (mirrored yaw), 1 = charge direction (same as the charger), 2 = opposite direction (+180)", FCVAR_NOTIFY, true, 0.0, true, 2.0);
 	g_cvBlockBoth		= CreateConVar("paic_block_both", "1", "1 = block the charge when the charger OR the target is in a deadly spot, 0 = like the VScript (when both are deadly the charge is allowed, and forced at point-blank)", FCVAR_NOTIFY, true, 0.0, true, 1.0);
@@ -253,11 +258,25 @@ void ThinkCharger( int client )
 
 	bool hitTarget = (hitEntity == target);
 
+	// The ray above only says "the target is visible". The charger's body is wider than a ray: at a corner, a railing or a prop
+	// the ray passes but the charger does not. Aim snaps and forced charges need a clear path for the whole body.
+	// walkable = the ground walk along the straight line works (sampled, slope/stairs aware).
+	// The horizontal body hull alone fails on stairs (it hits the risers), so either one counts as a clear line.
+	bool walkable = HasDirectPath(client, target);
+
 	float origin[3], targetOrigin[3];
 	GetClientAbsOrigin(client, origin);
 	GetClientAbsOrigin(target, targetOrigin);
 	float distance = GetVectorDistance(origin, targetOrigin);
 	bool meleeRange = distance < MELEE_RANGE;
+
+	// A free sweep through the air (up to a ledge, up a stairwell) is not a charge line: the charger runs on the floor.
+	// So the body check alone only counts on the same level; with a height difference the floor walk must work.
+	bool sameLevel = FloatAbs(targetOrigin[2] - origin[2]) <= WALK_MAX_STEP_UP;
+	bool clearLine = walkable || (sameLevel && HasClearBody(client, target));
+	// steepness of the line to the target: a far charge goes straight, so on a steep slope it runs into the steps / railing
+	float slope = (distance > 1.0) ? FloatAbs(targetOrigin[2] - origin[2]) / distance : 0.0;
+	bool gentle = slope <= FAR_MAX_SLOPE;
 
 	float chance = 100.0 - (distance / CHARGE_RANGE * 100.0);
 	if ( chance > 100.0 )
@@ -273,16 +292,26 @@ void ThinkCharger( int client )
 	bool deadlyTarget = IsDeadly(target, client, g_cvTargetDir.IntValue);
 
 	// aim at the target (before the charge, or while charging when still far away)
+	// only with a clear line: snapping the view at a target behind a corner sends the charge straight into the wall
 	if ( carryVictim != target || pummelVictim != target )
 	{
 		if ( isCharging )
 		{
 			SetEntProp(ability, Prop_Send, "m_hasBeenUsed", 0);	// the game does not reset it after the first charge
 
-			if ( chance < 60.0 && chargeTime > 1.5 )
-				AimAt(client, target);
+			if ( clearLine && chance < 60.0 && chargeTime > 1.5 )
+			{
+				float ang[3], fwd[3], dir[3];
+				GetClientEyeAngles(client, ang);
+				GetAngleVectors(ang, fwd, NULL_VECTOR, NULL_VECTOR);
+				SubtractVectors(targetOrigin, origin, dir);
+				NormalizeVector(dir, dir);
+			
+				if ( GetVectorDotProduct(fwd, dir) > 0.8 )
+					AimAt(client, target);
+			}
 		}
-		else if ( !meleeRange )
+		else if ( clearLine && !meleeRange )
 		{
 			AimAt(client, target);
 		}
@@ -297,13 +326,16 @@ void ThinkCharger( int client )
 		// paic_block_both 0 = VScript: when both are deadly the charge is allowed (and forced at point-blank)
 		bool blockThis = g_cvBlockBoth.BoolValue ? true : !deadlyBoth;
 
-		if ( blockThis && hitTarget && !HasDirectPath(client, target) )
+		if ( blockThis && hitTarget && !walkable )
 			g_bBlock[client] = true;
 
-		if ( !g_cvBlockBoth.BoolValue && deadlyBoth && hitTarget && chance > 90.0 )
+		if ( !g_cvBlockBoth.BoolValue && deadlyBoth && hitTarget && clearLine && chance > 90.0 )
 			PressAbility(client, ability, chargeUsed, meleeRange);
 	}
-	else if ( chance > 75.0 && hitTarget )
+	// a walkable line makes the deadly spots along it irrelevant for the charge itself (stairs flag deadly on the target side)
+	if ( walkable && gentle && !g_bBlock[client] && hitTarget && clearLine && chance > FAR_CHARGE_CHANCE )
+		PressAbility(client, ability, chargeUsed, meleeRange);
+	else if ( gentle && !deadlyAny && chance > FAR_CHARGE_CHANCE && hitTarget && clearLine )
 	{
 		PressAbility(client, ability, chargeUsed, meleeRange);
 	}
@@ -317,7 +349,8 @@ void ThinkCharger( int client )
 		g_bBlock[client] = false;
 		g_flStuckSince[client] = 0.0;
 	}
-	else if ( g_bBlock[client] && !meleeRange )
+	// only on the same level (the bridge case): releasing a charger below or above the target sends it into the steps
+	else if ( g_bBlock[client] && !meleeRange && sameLevel )
 	{
 		if ( g_flStuckSince[client] == 0.0 || GetVectorDistance(origin, g_vecStuckPos[client]) > STUCK_MOVE_DIST )
 		{
@@ -354,10 +387,35 @@ void ThinkCharger( int client )
 			g_iDebugState[client] = state;
 			g_flDebugNext[client] = GetGameTime() + 2.0;
 
-			PrintToServer("[PAIC] charger %d target %d dist %.0f chance %.0f hit %d deadly self/target %d/%d block %d press %d/%d",
-				client, target, distance, chance, hitTarget, deadlySelf, deadlyTarget, g_bBlock[client], g_bPressAttack[client], g_bPressAttack2[client]);
+			PrintToServer("[PAIC] charger %d target %d dist %.0f dz %.0f chance %.0f hit %d deadly self/target %d/%d block %d press %d/%d",
+				client, target, distance, targetOrigin[2] - origin[2], chance, hitTarget, deadlySelf, deadlyTarget, g_bBlock[client], g_bPressAttack[client], g_bPressAttack2[client]);
 		}
 	}
+}
+
+/**
+ * Can the charger's whole body move straight to the target? (player hull from the charger to the target, a little above the floor
+ * so stairs and curbs do not count). Only the target itself may be hit, at the end.
+ */
+bool HasClearBody( int client, int target )
+{
+	float start[3], end[3], mins[3], maxs[3];
+
+	GetClientAbsOrigin(client, start);
+	GetClientAbsOrigin(target, end);
+	GetClientMins(client, mins);
+	GetClientMaxs(client, maxs);
+
+	start[2] += 20.0;
+	end[2] += 20.0;
+	mins[2] = 0.0;
+	maxs[2] -= 20.0;
+
+	Handle trace = TR_TraceHullFilterEx(start, end, mins, maxs, MASK_PLAYERSOLID, TraceFilter_IgnoreSelf, client);
+	bool clear = !TR_DidHit(trace) || TR_GetEntityIndex(trace) == target;
+	delete trace;
+
+	return clear;
 }
 
 /** Keep the ability "not ready" until now + time. Never shortens a longer real cooldown. */
@@ -464,7 +522,8 @@ bool HasDirectPath( int client, int target )
 		previous = point;
 	}
 
-	return true;
+	// the walk followed the floor: it must have arrived at the target's height, not on a floor below / above it
+	return FloatAbs(previous[2] - end[2]) <= WALK_MAX_STEP_UP;
 }
 
 /**
