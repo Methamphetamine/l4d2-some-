@@ -4,7 +4,7 @@
  * Same as l4d2_prevent_ai_charge.sp, but a clear straight path lets the charger start its charge from far away
  * (FAR_CHARGE_CHANCE) instead of only at close range. Experimental, not the VScript behaviour.
  *
- * SourceMod port of the VScript "PreventAICharge" by Solved/Devlos (Timonenluca).
+ * SourceMod port of the VScript "PreventAICharge" by Solved/Devlos (Timonenluca)(https://steamcommunity.com/sharedfiles/filedetails/?id=2987835896).
  *
  * What it does for AI (bot) Chargers:
  *   - keeps the charger aimed at its target (snap aim) before / during a charge
