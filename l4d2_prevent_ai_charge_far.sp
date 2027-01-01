@@ -12,7 +12,7 @@
  *     (big height drop or dead end next to the charger / next to the target)
  *   - forces a charge / punch at point-blank range
  *
- * Requirements: SourceMod 1.12+, Actions extension, Left4DHooks.
+ * Requirements: SourceMod 1.13, Actions extension, Left4DHooks.
  *
  * How it is built:
  *   - a repeating timer (every 0.11s, same as the VScript think) evaluates every AI charger and caches
